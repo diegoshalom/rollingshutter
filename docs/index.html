@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rolling Shutter</title>
+<meta name="description" content="Simulador de rolling shutter en vivo con la cámara, en el navegador.">
+<style>
+  :root { --fondo:#10151c; --panel:#1a222c; --linea:#34414f; --texto:#eef2f5; --suave:#a9b6c2; --acento:#ffc44d; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  html, body { height:100%; margin:0; }
+  body { display:flex; flex-direction:column; height:100dvh; background:var(--fondo); color:var(--texto);
+         font:16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #escena { position:relative; flex:1; min-height:0; overflow:hidden; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+
+  #escena:has(#inicio:not([hidden])) canvas { object-position:top; }
+  #inicio { position:absolute; inset:0; display:flex; flex-direction:column; justify-content:flex-end;
+            align-items:flex-start; gap:14px; padding:clamp(20px,5vw,56px); overflow:auto;
+            background:linear-gradient(to top, rgba(16,21,28,.96) 15%, rgba(16,21,28,.55) 50%, transparent 80%); }
+  h1 { margin:0; font-size:clamp(2.2rem,7vw,4.2rem); line-height:1; letter-spacing:-.03em; }
+  #inicio p { margin:0; max-width:46ch; }
+  #inicio small { color:var(--suave); font-size:.875rem; }
+  #error { color:#ffb4a6; }
+
+  button, select { min-height:44px; padding:0 14px; border:1px solid var(--linea); border-radius:8px;
+                   background:var(--panel); color:var(--texto); font:inherit; cursor:pointer; }
+  button:hover, select:hover { border-color:var(--suave); }
+  :focus-visible { outline:3px solid var(--acento); outline-offset:2px; }
+  .principal, button[aria-pressed=true] { background:var(--acento); border-color:var(--acento); color:#1b1404; font-weight:600; }
+  .principal { padding:0 22px; }
+
+  #controles { display:flex; flex-wrap:wrap; align-items:center; gap:12px 22px;
+               padding:12px max(16px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+               border-top:1px solid var(--linea); }
+  .grupo { display:flex; align-items:center; gap:6px; }
+  .grupo button { min-width:44px; padding:0 12px; }
+  #barrido { width:150px; height:44px; accent-color:var(--acento); }
+  label { display:flex; align-items:center; gap:8px; }
+  label input[type=checkbox] { width:20px; height:20px; accent-color:var(--acento); }
+  output { min-width:3.6em; font-variant-numeric:tabular-nums; }
+  select { max-width:210px; }
+  #info { margin-left:auto; color:var(--suave); font-size:.875rem; font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<main id="escena">
+  <canvas id="lienzo" aria-label="Imagen con efecto rolling shutter"></canvas>
+  <section id="inicio">
+    <h1>Rolling Shutter</h1>
+    <p>Cada línea de la imagen muestra un instante distinto. Las aspas del fondo son rectas: se curvan porque giran mientras pasa el barrido.</p>
+    <p id="error" role="alert" hidden></p>
+    <button id="encender" class="principal">Encender la cámara</button>
+    <small>El video se procesa en tu dispositivo y no se envía a ningún lado.</small>
+  </section>
+</main>
+
+<div id="controles" hidden>
+  <div class="grupo" id="direcciones" role="group" aria-label="Dirección del barrido">
+    <button data-dir="up" aria-pressed="false" aria-label="Hacia arriba" title="Hacia arriba">↑</button>
+    <button data-dir="down" aria-pressed="true" aria-label="Hacia abajo" title="Hacia abajo">↓</button>
+    <button data-dir="left" aria-pressed="false" aria-label="Hacia la izquierda" title="Hacia la izquierda">←</button>
+    <button data-dir="right" aria-pressed="false" aria-label="Hacia la derecha" title="Hacia la derecha">→</button>
+  </div>
+  <label>Barrido <input id="barrido" type="range" min="0.2" max="6" step="0.1" value="4"><output id="segundos">4,0 s</output></label>
+  <label><input id="espejo" type="checkbox" checked> Espejo</label>
+  <label><input id="suave" type="checkbox" checked> Suavizar</label>
+  <select id="camaras" aria-label="Cámara" hidden></select>
+  <div class="grupo">
+    <button id="foto">Guardar foto</button>
+    <button id="completa">Pantalla completa</button>
+  </div>
+  <span id="info"></span>
+</div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const lienzo = $('lienzo'), video = document.createElement('video');
+video.muted = true; video.playsInline = true;
+
+const FPS_MAX = 30, SEG_MAX = 6;
+const CAPAS = FPS_MAX * SEG_MAX + 2;   // cuadros guardados en la memoria circular
+const LADO_MAX = 640;                  // lado mayor de los cuadros guardados
+
+const ajustes = { dir:'down', segundos:4, espejo:true, suave:true };
+
+/* ---------- WebGL: memoria circular de cuadros + armado de la imagen ---------- */
+const gl = lienzo.getContext('webgl2', { alpha:false, antialias:false });
+
+const VERT = `#version 300 es
+out vec2 uv;
+void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); uv = p; gl_Position = vec4(p*2.-1., 0, 1); }`;
+
+const GUARDAR = `#version 300 es
+precision highp float;
+uniform sampler2D cuadro; in vec2 uv; out vec4 color;
+void main(){ color = texture(cuadro, uv); }`;
+
+// El retraso crece a lo largo del barrido: 0 en un borde (presente), "retraso" en el otro (pasado).
+const ARMAR = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2DArray;
+uniform sampler2DArray cuadros;
+uniform int actual, cantidad, capas, dir;
+uniform float retraso;
+uniform bool espejo, suave;
+in vec2 uv; out vec4 color;
+vec4 hace(int n, vec2 p){
+  n = min(n, cantidad - 1);
+  return texture(cuadros, vec3(p, float((actual - n + capas) % capas)));
+}
+void main(){
+  vec2 p = vec2(uv.x, 1. - uv.y);                       // (0,0) = arriba a la izquierda
+  float s = dir==0 ? 1.-p.y : dir==1 ? p.y : dir==2 ? 1.-p.x : p.x;   // up, down, left, right
+  float edad = s * retraso;
+  if (espejo) p.x = 1. - p.x;
+  int n = int(floor(edad));
+  color = suave ? mix(hace(n, p), hace(n+1, p), fract(edad)) : hace(n, p);
+}`;
+
+let progGuardar, progArmar, uni, texEntrada, texCuadros, fbo;
+let ancho = 0, alto = 0, actual = -1, cantidad = 0;
+
+function programa(fuente) {
+  const p = gl.createProgram();
+  for (const [tipo, src] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, fuente]]) {
+    const s = gl.createShader(tipo);
+    gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+
+function iniciarGL() {
+  progGuardar = programa(GUARDAR); progArmar = programa(ARMAR);
+  uni = {};
+  for (const n of ['actual','cantidad','capas','dir','retraso','espejo','suave']) uni[n] = gl.getUniformLocation(progArmar, n);
+  gl.bindVertexArray(gl.createVertexArray());
+  fbo = gl.createFramebuffer();
+  texEntrada = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texEntrada);
+  filtros(gl.TEXTURE_2D);
+  texCuadros = null; ancho = alto = 0;
+}
+
+function filtros(t) {
+  gl.texParameteri(t, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(t, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(t, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(t, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+
+function reservar(w, h) {
+  if (texCuadros) gl.deleteTexture(texCuadros);
+  while (gl.getError() !== gl.NO_ERROR && !gl.isContextLost());
+  texCuadros = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, texCuadros);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, w, h, CAPAS);
+  filtros(gl.TEXTURE_2D_ARRAY);
+  ancho = w; alto = h; lienzo.width = w; lienzo.height = h;
+  vaciar();
+}
+
+function vaciar() { actual = -1; cantidad = 0; }
+
+function procesar(fuente, w, h) {
+  if (!gl || gl.isContextLost() || !w || !h) return;
+  const k = Math.min(1, LADO_MAX / Math.max(w, h));
+  const W = Math.round(w * k), H = Math.round(h * k);
+  if (W !== ancho || H !== alto) reservar(W, H);
+
+  // 1. guardar el cuadro nuevo en la capa siguiente
+  actual = (actual + 1) % CAPAS;
+  cantidad = Math.min(cantidad + 1, CAPAS);
+  gl.viewport(0, 0, W, H);
+  gl.bindTexture(gl.TEXTURE_2D, texEntrada);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, fuente);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texCuadros, 0, actual);
+  gl.useProgram(progGuardar);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  armar();
+}
+
+function armar() {
+  if (cantidad < 1 || gl.isContextLost()) return;
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, texCuadros);
+  gl.useProgram(progArmar);
+  gl.uniform1i(uni.actual, actual);
+  gl.uniform1i(uni.cantidad, cantidad);
+  gl.uniform1i(uni.capas, CAPAS);
+  gl.uniform1i(uni.dir, ['up','down','left','right'].indexOf(ajustes.dir));
+  gl.uniform1f(uni.retraso, Math.min(ajustes.segundos * fps, CAPAS - 1));
+  gl.uniform1i(uni.espejo, enVivo && ajustes.espejo);
+  gl.uniform1i(uni.suave, ajustes.suave);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ---------- Demo de inicio: una hélice que pasa por el mismo proceso ---------- */
+const dibujo = document.createElement('canvas'); dibujo.width = 640; dibujo.height = 480;
+const c2 = dibujo.getContext('2d', { willReadFrequently:true });
+let cuadroDemo = 0, ultimoDemo = 0;
+
+function pasoDemo() {
+  c2.fillStyle = '#10151c'; c2.fillRect(0, 0, 640, 480);
+  c2.save(); c2.translate(320, 215); c2.rotate(cuadroDemo++ / 30 * 1.1);
+  ['#ffc44d', '#ff7a59', '#5cc8c2'].forEach(color => {
+    c2.fillStyle = color; c2.beginPath(); c2.roundRect(14, -13, 185, 26, 13); c2.fill();
+    c2.rotate(Math.PI * 2 / 3);
+  });
+  c2.fillStyle = '#eef2f5'; c2.beginPath(); c2.arc(0, 0, 20, 0, 7); c2.fill();
+  c2.restore();
+  procesar(dibujo, 640, 480);
+}
+function animarDemo(t) {
+  if (enVivo) return;
+  if (t - ultimoDemo > 30) { ultimoDemo = t; pasoDemo(); }
+  requestAnimationFrame(animarDemo);
+}
+function iniciarDemo() {
+  fps = 30; vaciar();
+  for (let i = 0; i < 125; i++) pasoDemo();
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) requestAnimationFrame(animarDemo);
+}
+
+/* ---------- Cámara ---------- */
+let enVivo = false, flujo = null, fps = 30, fpsMedido = 30, tAnterior = 0, tVideo = -1, turno = 0;
+
+function alCuadro(ahora) {
+  const dt = ahora - tAnterior;
+  if (dt < 1000 / FPS_MAX * 0.75) return;             // cámaras de 60 fps: se usa la mitad
+  tAnterior = ahora;
+  if (dt < 500) {
+    fpsMedido += (1000 / dt - fpsMedido) * 0.05;
+    // se actualiza a saltos para que la imagen no tiemble con cada variación
+    if (Math.abs(fpsMedido - fps) > fps * 0.12) fps = fpsMedido;
+  }
+  procesar(video, video.videoWidth, video.videoHeight);
+}
+
+function escuchar(mio) {
+  const seguir = ahora => {
+    if (!enVivo || mio !== turno) return;
+    if (video.requestVideoFrameCallback) { alCuadro(ahora); video.requestVideoFrameCallback(seguir); }
+    else {
+      if (video.currentTime !== tVideo) { tVideo = video.currentTime; alCuadro(ahora); }
+      requestAnimationFrame(seguir);
+    }
+  };
+  video.requestVideoFrameCallback ? video.requestVideoFrameCallback(seguir) : requestAnimationFrame(seguir);
+}
+
+function detener() { if (flujo) flujo.getTracks().forEach(t => t.stop()); flujo = null; }
+
+async function encender(id) {
+  const mio = ++turno;
+  $('encender').disabled = true; $('error').hidden = true;
+  try {
+    if (!navigator.mediaDevices) throw Object.assign(new Error(), { name:'SinHTTPS' });
+    detener();
+    const nuevo = await navigator.mediaDevices.getUserMedia({ audio:false, video:{
+      ...(id ? { deviceId:{ exact:id } } : { facingMode:'user' }),
+      width:{ ideal:640 }, height:{ ideal:480 }, frameRate:{ ideal:30 } } });
+    if (mio !== turno) { nuevo.getTracks().forEach(t => t.stop()); return; }
+    flujo = nuevo;
+    video.srcObject = flujo;
+    await video.play();
+    const pista = flujo.getVideoTracks()[0];
+    pista.onended = () => { if (mio === turno) volver('La cámara se desconectó.'); };
+    if (pista.getSettings().facingMode === 'environment') $('espejo').checked = ajustes.espejo = false;
+    if (!enVivo) { $('inicio').hidden = true; $('controles').hidden = false; }
+    enVivo = true; vaciar(); fps = fpsMedido = 30; tAnterior = 0;
+    escuchar(mio);
+    listarCamaras(pista.getSettings().deviceId);
+  } catch (e) {
+    if (mio !== turno) return;
+    volver({
+      NotAllowedError:'No hay permiso para usar la cámara. Habilitalo en el navegador y probá de nuevo.',
+      NotFoundError:'No se encontró ninguna cámara conectada.',
+      NotReadableError:'La cámara está ocupada. Cerrá el otro programa que la usa y probá de nuevo.',
+      SinHTTPS:'El navegador solo permite usar la cámara en páginas con HTTPS.'
+    }[e.name] || 'No se pudo encender la cámara (' + e.name + ').');
+  } finally { $('encender').disabled = false; }
+}
+
+function volver(mensaje) {
+  turno++; detener();
+  const venia = enVivo; enVivo = false;
+  $('inicio').hidden = false; $('controles').hidden = true;
+  $('error').textContent = mensaje; $('error').hidden = false;
+  if (venia) iniciarDemo();
+}
+
+async function listarCamaras(actualId) {
+  const lista = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  $('camaras').replaceChildren(...lista.map((d, i) => new Option(d.label || 'Cámara ' + (i + 1), d.deviceId, false, d.deviceId === actualId)));
+  $('camaras').hidden = lista.length < 2;
+}
+
+/* ---------- Controles ---------- */
+$('encender').onclick = () => encender();
+$('camaras').onchange = e => encender(e.target.value);
+$('direcciones').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  ajustes.dir = b.dataset.dir;
+  for (const o of $('direcciones').children) o.setAttribute('aria-pressed', o === b);
+};
+$('barrido').oninput = e => {
+  ajustes.segundos = +e.target.value;
+  $('segundos').textContent = ajustes.segundos.toFixed(1).replace('.', ',') + ' s';
+};
+$('espejo').onchange = e => ajustes.espejo = e.target.checked;
+$('suave').onchange = e => ajustes.suave = e.target.checked;
+$('foto').onclick = () => {
+  armar();                                             // toBlob necesita el dibujo recién hecho
+  lienzo.toBlob(b => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(b); a.download = 'rolling-shutter-' + Date.now() + '.png'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  });
+};
+if (document.documentElement.requestFullscreen)
+  $('completa').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+else $('completa').hidden = true;                      // iPhone no lo permite
+
+setInterval(() => { if (enVivo) $('info').textContent = ancho + '×' + alto + ' · ' + Math.round(fpsMedido) + ' fps'; }, 500);
+
+if (gl) {
+  lienzo.addEventListener('webglcontextlost', e => e.preventDefault());
+  lienzo.addEventListener('webglcontextrestored', () => { iniciarGL(); if (!enVivo) iniciarDemo(); });
+  iniciarGL(); iniciarDemo();
+} else {
+  $('error').textContent = 'Este navegador no tiene WebGL 2, que la página necesita. Probá con una versión actual de Chrome, Firefox, Edge o Safari.';
+  $('error').hidden = false; $('encender').hidden = true;
+}
+</script>
+</body>
+</html>
